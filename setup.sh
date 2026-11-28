@@ -219,6 +219,20 @@ function link_claude {
     make_link "$SCRIPT_DIR/claude/ccstatusline/settings.json" "$HOME/.ccstatusline/settings.json"
 }
 
+function link_opencode {
+    echo "Linking opencode"
+    # Link files individually: ~/.config/opencode also holds secrets (omlx.key, service.json)
+    make_link "$SCRIPT_DIR/opencode/opencode.json" "$HOME/.config/opencode/opencode.json"
+    for file in "$SCRIPT_DIR"/opencode/plugins/*
+    do
+        bname=$(basename "$file")
+        make_link "$file" "$HOME/.config/opencode/plugins/$bname"
+    done
+    if [ ! -s "$HOME/.config/opencode/omlx.key" ]; then
+        echo "> oMLX models need an API key in ~/.config/opencode/omlx.key (chmod 600)"
+    fi
+}
+
 function link_environment.d {
     echo "Linking environment.d"
     for file in "$SCRIPT_DIR"/environment.d/*
@@ -270,6 +284,7 @@ function link_mac {
 function link_linux_desktop {
     link_server
     run apps
+    run opencode
     run environment.d
 
     # if dconf for gnome is present, restore gnome settings
