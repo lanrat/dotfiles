@@ -203,6 +203,13 @@ function link_apps {
     link_appimage "OrcaSlicer*.AppImage" "orcaslicer.desktop"
     link_appimage "FreeCAD*.AppImage" "freecad.desktop"
 
+    ## CLIs bundled inside desktop apps
+    # OpenCode desktop ships its CLI but does not put it on PATH
+    if [ -x "/opt/OpenCode/resources/opencode-cli" ]; then
+        echo ">> found: OpenCode desktop CLI"
+        make_link "/opt/OpenCode/resources/opencode-cli" "$HOME/.local/bin/opencode"
+    fi
+
     update-desktop-database "$HOME/.local/share/applications/"
 }
 
