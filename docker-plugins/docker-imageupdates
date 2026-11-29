@@ -28,9 +28,10 @@ usage() {
 	echo ""
 	echo "Output is colored when writing to a terminal; set NO_COLOR=1 to disable."
 	echo ""
-	echo "Registries are queried with anonymous HEAD requests (via curl), which don't"
-	echo "count toward Docker Hub's pull rate limit. Images that need credentials fall"
-	echo "back to 'docker buildx imagetools inspect', which uses your 'docker login'."
+	echo "Registries are queried with HEAD requests (via curl), which don't count toward"
+	echo "Docker Hub's pull rate limit, using your 'docker login' credentials when saved"
+	echo "(reading them needs jq). If that fails, it falls back to"
+	echo "'docker buildx imagetools inspect'."
 }
 
 # Manifest types docker pull accepts; the registry returns the digest of whichever
@@ -38,16 +39,46 @@ usage() {
 MANIFEST_ACCEPT="application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
 
 # HEAD a manifest URL, optionally with a bearer token; prints the final response's headers.
+# Auth headers go through curl's stdin config so they don't show up in `ps`.
 head_manifest() {
-	local auth=()
-	[[ -n "$2" ]] && auth=(-H "Authorization: Bearer $2")
-	curl -sIL --max-time 15 "${auth[@]}" -H "Accept: $MANIFEST_ACCEPT" "$1" 2>/dev/null | tr -d '\r'
+	{
+		echo "header = \"Accept: $MANIFEST_ACCEPT\""
+		[[ -n "$2" ]] && echo "header = \"Authorization: Bearer $2\""
+	} | curl -sIL --max-time 15 -K - "$1" 2>/dev/null | tr -d '\r'
 }
 
-# Get the registry digest with anonymous HEAD requests, which don't count toward
-# Docker Hub's pull rate limit. Prints the digest or "ERR rate limited"; returns 1
-# when the registry needs something else (credentials, plain HTTP, ...) so the
-# caller can fall back to buildx.
+# Print the base64 "user:secret" docker login saved for a registry host, if any.
+# Supports plain config.json auths and credential helpers; needs jq.
+registry_auth() {
+	local host="$1" config="${DOCKER_CONFIG:-$HOME/.docker}/config.json" key helper
+	command -v jq >/dev/null && [[ -r "$config" ]] || return 1
+	key="$host"
+	[[ "$host" == registry-1.docker.io ]] && key="https://index.docker.io/v1/"
+	helper=$(jq -r --arg k "$key" '.credHelpers[$k] // .credsStore // empty' "$config" 2>/dev/null)
+	if [[ -n "$helper" ]]; then
+		"docker-credential-$helper" get <<<"$key" 2>/dev/null |
+			jq -r 'select(.Username and .Secret) | "\(.Username):\(.Secret)" | @base64' 2>/dev/null
+	else
+		jq -r --arg k "$key" '(.auths[$k] // .auths["https://\($k)"] // {}).auth // empty' "$config" 2>/dev/null
+	fi
+}
+
+# Request a pull token from a registry's token service, with basic auth if given.
+fetch_token() {
+	local realm="$1" service="$2" scope="$3" basic="$4" json
+	json=$(
+		if [[ -n "$basic" ]]; then echo "header = \"Authorization: Basic $basic\""; fi |
+			curl -s --max-time 15 -K - -G "$realm" \
+				${service:+--data-urlencode "service=$service"} --data-urlencode "scope=$scope" 2>/dev/null
+	)
+	[[ "$json" =~ \"(access_)?token\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]] || return 1
+	echo "${BASH_REMATCH[2]}"
+}
+
+# Get the registry digest with HEAD requests, which don't count toward Docker
+# Hub's pull rate limit. Uses your docker login for the registry if there is one,
+# otherwise anonymous access. Prints the digest, or returns 1 so the caller can
+# fall back to buildx (private images, rate limits, plain-HTTP registries, ...).
 head_digest() {
 	local ref="$1" registry="docker.io" name="$1" tag="latest"
 	# Split off the tag (a ':' after the last '/'; earlier ones are a registry port)
@@ -70,25 +101,22 @@ head_digest() {
 	status=$(grep -E '^HTTP/' <<<"$headers" | tail -1 | cut -d' ' -f2)
 
 	if [[ "$status" == 401 ]]; then
-		# Anonymous token from the registry's Bearer challenge
-		local challenge realm service="" scope="repository:$name:pull" json
+		local challenge realm service="" scope="repository:$name:pull" basic
 		challenge=$(grep -i '^www-authenticate: *bearer' <<<"$headers" | tail -1)
 		[[ "$challenge" =~ realm=\"([^\"]+)\" ]] || return 1
 		realm="${BASH_REMATCH[1]}"
 		[[ "$challenge" =~ service=\"([^\"]+)\" ]] && service="${BASH_REMATCH[1]}"
 		[[ "$challenge" =~ scope=\"([^\"]+)\" ]] && scope="${BASH_REMATCH[1]}"
-		json=$(curl -s --max-time 15 -G "$realm" ${service:+--data-urlencode "service=$service"} \
-			--data-urlencode "scope=$scope" 2>/dev/null)
-		[[ "$json" =~ \"(access_)?token\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]] || return 1
-		token="${BASH_REMATCH[2]}"
+		# Logged-in token first (own rate limit, private images), then anonymous
+		basic=$(registry_auth "$registry")
+		if [[ -n "$basic" ]]; then
+			token=$(fetch_token "$realm" "$service" "$scope" "$basic")
+		fi
+		[[ -n "$token" ]] || token=$(fetch_token "$realm" "$service" "$scope") || return 1
 		headers=$(head_manifest "$url" "$token")
 		status=$(grep -E '^HTTP/' <<<"$headers" | tail -1 | cut -d' ' -f2)
 	fi
 
-	if [[ "$status" == 429 ]]; then
-		echo "ERR rate limited (try again later or docker login)"
-		return 0
-	fi
 	local digest
 	digest=$(grep -i '^docker-content-digest:' <<<"$headers" | tail -1 | tr -d ' ' | cut -d: -f2-)
 	[[ "$status" == 200 && "$digest" == sha256:* ]] || return 1
